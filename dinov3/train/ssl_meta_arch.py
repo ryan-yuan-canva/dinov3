@@ -15,6 +15,7 @@ import dinov3.distributed as distributed
 from dinov3.checkpointer import init_fsdp_model_from_checkpoint
 from dinov3.configs import get_default_config
 from dinov3.data import DataAugmentationDINO
+from dinov3.data.rgba_augmentations import DataAugmentationDINORGBA
 from dinov3.fsdp.ac_compile_parallelize import ac_compile_parallelize
 from dinov3.layers.dino_head import DINOHead
 from dinov3.loss import DINOLoss, GramLoss, KoLeoLoss, KoLeoLossDistributed, iBOTPatchLoss
@@ -260,6 +261,12 @@ class SSLMetaArch(nn.Module):
                 f"OPTIONS -- global crops GRAM teacher resize antialias: {cfg.gram.global_teacher_resize_antialias}"
             )
 
+        # RGBA settings
+        self.rgba_enabled = getattr(cfg, "rgba", {}).get("enabled", False) if hasattr(cfg, "rgba") else False
+        self.rgba_alpha_loss_weighting = (
+            cfg.rgba.alpha_loss_weighting if self.rgba_enabled else False
+        )
+
     def _setup_distillation(self):
         logger.info(f"Performing distillation from {self.cfg.distillation.full_cfg_path}")
 
@@ -381,6 +388,14 @@ class SSLMetaArch(nn.Module):
         else:
             gram_teacher_crops = None
 
+        # RGBA alpha weights for loss masking
+        if self.rgba_alpha_loss_weighting and "collated_global_alpha_weights" in data:
+            global_alpha_weights = data["collated_global_alpha_weights"].cuda(non_blocking=True)
+            local_alpha_weights = data["collated_local_alpha_weights"].cuda(non_blocking=True)
+        else:
+            global_alpha_weights = None
+            local_alpha_weights = None
+
         # Teacher output (will trigger an all-gather to unshard)
         teacher_global = self.get_teacher_output(
             global_crops.unflatten(0, (n_global_crops, B)),
@@ -421,6 +436,8 @@ class SSLMetaArch(nn.Module):
             mask_indices_list=mask_indices_list,
             masks_weight=masks_weight,
             iteration=iteration,
+            global_alpha_weights=global_alpha_weights,
+            local_alpha_weights=local_alpha_weights,
         )
 
         self.backprop_loss(loss_accumulator)
@@ -592,9 +609,12 @@ class SSLMetaArch(nn.Module):
         mask_indices_list,
         masks_weight,
         iteration,
+        global_alpha_weights=None,
+        local_alpha_weights=None,
     ):
         n_global_crops = student_global["cls_after_head"].shape[0]
         n_local_crops = student_local["cls_after_head"].shape[0]
+        B = student_global["cls_after_head"].shape[1]
         loss_dict = {}
         loss_accumulator = 0.0
 
@@ -607,10 +627,22 @@ class SSLMetaArch(nn.Module):
         dino_local_scale = dino_local_terms / (dino_global_terms + dino_local_terms)
         koleo_scale = n_global_crops
 
+        # Prepare per-image alpha weights for DINO CLS loss
+        # global_alpha_weights: [n_global_crops * B, N] -> per-image mean
+        if global_alpha_weights is not None:
+            global_alpha_per_image = global_alpha_weights.mean(dim=-1)  # [n_global_crops * B]
+            global_alpha_per_image = global_alpha_per_image.unflatten(0, (n_global_crops, B))  # [n_global, B]
+            local_alpha_per_image = local_alpha_weights.mean(dim=-1)  # [n_local_crops * B]
+            local_alpha_per_image = local_alpha_per_image.unflatten(0, (n_local_crops, B))  # [n_local, B]
+        else:
+            global_alpha_per_image = None
+            local_alpha_per_image = None
+
         # DINO local loss: compare post-head CLS tokens: student(local crops) vs. teacher(global crops)
         dino_local_crops_loss = self.dino_loss(
             student_logits=student_local["cls_after_head"],
             teacher_probs=teacher_global["cls_centered"],
+            alpha_weights=local_alpha_per_image,
         )
         loss_dict["dino_local_crops_loss"] = dino_local_crops_loss
 
@@ -628,32 +660,55 @@ class SSLMetaArch(nn.Module):
             student_logits=student_global["cls_after_head"],
             teacher_probs=teacher_global["cls_centered"],
             ignore_diagonal=self.dino_global_ignore_diagonal,
+            alpha_weights=global_alpha_per_image,
         )
         loss_dict["dino_global_crops_loss"] = dino_global_crops_loss
         loss_accumulator += self.dino_loss_weight * dino_global_scale * dino_global_crops_loss
 
         # Koleo: regularize pre-head CLS tokens of student(global crops)
-        koleo_loss = sum(self.koleo_loss(x) for x in student_global["cls_pre_head"]) / n_global_crops
+        if global_alpha_per_image is not None:
+            koleo_loss = sum(
+                self.koleo_loss(x, alpha_image_weights=w)
+                for x, w in zip(student_global["cls_pre_head"], global_alpha_per_image)
+            ) / n_global_crops
+        else:
+            koleo_loss = sum(self.koleo_loss(x) for x in student_global["cls_pre_head"]) / n_global_crops
         loss_dict["koleo_loss"] = koleo_loss
         loss_accumulator += self.dino_koleo_loss_weight * koleo_scale * koleo_loss
 
-        # IBOT loss
+        # IBOT loss: per-patch alpha weights for masked patches
+        ibot_alpha_patch_weights = None
+        if global_alpha_weights is not None:
+            # global_alpha_weights: [n_global_crops * B, N], masks: [B_masks, N]
+            # mask_indices_list indexes into the flattened masks
+            # We need to get per-patch alpha for the masked patches
+            # The global alpha corresponds to the global crops used for iBOT
+            alpha_flat = global_alpha_weights.flatten()  # [n_global_crops * B * N]
+            ibot_alpha_patch_weights = torch.index_select(alpha_flat, 0, mask_indices_list)
+
         ibot_patch_loss = self.ibot_patch_loss.forward_masked(
             student_global["masked_patch_after_head"],
             teacher_global["masked_patch_centered"],
             student_masks_flat=masks,
             n_masked_patches=mask_indices_list.shape[0],
             masks_weight=masks_weight,
+            alpha_patch_weights=ibot_alpha_patch_weights,
         )
         loss_dict["ibot_loss"] = ibot_patch_loss
         loss_accumulator += self.ibot_loss_weight * ibot_patch_loss
 
         # Gram loss
         if self.gram_use_loss:
+            # Prepare alpha weights for gram loss
+            gram_alpha = None
+            if global_alpha_weights is not None:
+                gram_alpha = global_alpha_weights.unflatten(0, (n_global_crops, B)).flatten(0, 1)  # [n_crops*B, N]
+
             gram_loss = self.gram_loss(
                 gram_global["student_patches"],
                 gram_global["teacher_patches"],
                 img_level=self.gram_img_level,
+                alpha_patch_weights=gram_alpha,
             )
 
             if self.gram_loss_schedule is not None:
@@ -667,7 +722,6 @@ class SSLMetaArch(nn.Module):
 
             if self.gram_compute_stats:
                 with torch.no_grad():
-                    # Save stats over masked / unmasked tokens
                     gram_loss_masked = self.gram_loss(
                         gram_global["orig_student_patches"][masks].detach(),
                         gram_global["orig_teacher_patches"][masks],
@@ -745,6 +799,24 @@ class SSLMetaArch(nn.Module):
             torch._foreach_add_(gramteacher_param_list, teacher_param_list, alpha=1 - m)
 
     def build_data_augmentation_dino(self, cfg):
+        if self.rgba_enabled:
+            rgba_cfg = cfg.rgba
+            return DataAugmentationDINORGBA(
+                cfg.crops.global_crops_scale,
+                cfg.crops.local_crops_scale,
+                cfg.crops.local_crops_number,
+                global_crops_size=cfg.crops.global_crops_size,
+                local_crops_size=cfg.crops.local_crops_size,
+                gram_teacher_crops_size=cfg.crops.gram_teacher_crops_size,
+                gram_teacher_no_distortions=cfg.crops.gram_teacher_no_distortions,
+                horizontal_flips=cfg.crops.horizontal_flips,
+                patch_size=cfg.student.patch_size,
+                min_alpha_coverage=rgba_cfg.min_alpha_coverage,
+                rgb_mean=rgba_cfg.rgb_mean,
+                rgb_std=rgba_cfg.rgb_std,
+                alpha_mean=rgba_cfg.alpha_mean,
+                alpha_std=rgba_cfg.alpha_std,
+            )
         return DataAugmentationDINO(
             cfg.crops.global_crops_scale,
             cfg.crops.local_crops_scale,
