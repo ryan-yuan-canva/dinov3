@@ -11,6 +11,7 @@ import torch
 from torch.utils.data import Sampler
 
 from .datasets import ADE20K, CocoCaptions, ImageNet, ImageNet22k, NYU
+from .datasets.rgba_dataset import RGBADataset, RGBAMultiLayerDataset
 from .samplers import EpochSampler, InfiniteSampler, ShardedInfiniteSampler
 
 logger = logging.getLogger("dinov3")
@@ -51,7 +52,7 @@ def _parse_dataset_str(dataset_str: str):
 
     for token in tokens[1:]:
         key, value = token.split("=")
-        assert key in ("root", "extra", "split")
+        assert key in ("root", "extra", "split", "canvas_size", "dataset_length", "background_mode")
         kwargs[key] = value
 
     if name == "ImageNet":
@@ -72,6 +73,10 @@ def _parse_dataset_str(dataset_str: str):
         class_ = NYU
         if "split" in kwargs:
             kwargs["split"] = NYU.Split[kwargs["split"]]
+    elif name == "RGBADataset":
+        class_ = RGBADataset
+    elif name == "RGBAMultiLayerDataset":
+        class_ = RGBAMultiLayerDataset
     else:
         raise ValueError(f'Unsupported dataset "{name}"')
 

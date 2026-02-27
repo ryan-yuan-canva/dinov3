@@ -32,6 +32,19 @@ def collate_data_and_cast(
     else:
         collated_gram_teacher_crops = None
 
+    # RGBA alpha weights (per-patch, for loss weighting)
+    has_alpha_weights = "global_alpha_weights" in samples_list[0][0]
+    if has_alpha_weights:
+        collated_global_alpha_weights = torch.stack(
+            [s[0]["global_alpha_weights"][i] for i in range(n_global_crops) for s in samples_list]
+        )  # [n_global_crops * B, N]
+        collated_local_alpha_weights = torch.stack(
+            [s[0]["local_alpha_weights"][i] for i in range(n_local_crops) for s in samples_list]
+        )  # [n_local_crops * B, N]
+    else:
+        collated_global_alpha_weights = None
+        collated_local_alpha_weights = None
+
     if local_batch_size is not None:
         # multi-distillation case, number of masks is different because the number of samples masked
         # is different of the number of samples passed into the teacher initially
@@ -75,6 +88,9 @@ def collate_data_and_cast(
     }
     if collated_gram_teacher_crops is not None:
         out["collated_gram_teacher_crops"] = collated_gram_teacher_crops.to(dtype)
+    if collated_global_alpha_weights is not None:
+        out["collated_global_alpha_weights"] = collated_global_alpha_weights
+        out["collated_local_alpha_weights"] = collated_local_alpha_weights
     return out
 
 
