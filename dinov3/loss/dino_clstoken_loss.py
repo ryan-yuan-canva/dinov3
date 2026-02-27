@@ -69,11 +69,13 @@ class DINOLoss(nn.Module):
         Q *= B  # the colomns must sum to 1 so that Q is an assignment
         return Q.t()
 
-    def forward(self, student_logits, teacher_probs, ignore_diagonal=False):
+    def forward(self, student_logits, teacher_probs, ignore_diagonal=False, alpha_weights=None):
         """
         Cross-entropy between softmax outputs of the teacher and student networks.
         student_logits: [student crops, batch, prototypes]
         teacher_probs:  [teacher crops, batch, prototypes] must sum to 1 over the last dim
+        alpha_weights:  optional [student crops, batch] per-image alpha coverage weights in [0, 1].
+                        When provided, each sample's loss contribution is scaled by its alpha weight.
 
         loss = 0
         count = 0
@@ -89,6 +91,21 @@ class DINOLoss(nn.Module):
         student_crops, B, K = student_logits.shape
         teacher_crops, _, _ = teacher_probs.shape
         student_logits = F.log_softmax(student_logits.float() / self.student_temp, dim=-1)
+        if alpha_weights is not None:
+            # alpha_weights: [student_crops, B] -> per-sample weight
+            per_sample_loss = -torch.einsum("s b k, t b k -> s t b", student_logits, teacher_probs)
+            if ignore_diagonal:
+                min_st = min(student_crops, teacher_crops)
+                for d in range(min_st):
+                    per_sample_loss[d, d, :] = 0.0
+                n_terms = student_crops * teacher_crops - min_st
+            else:
+                n_terms = student_crops * teacher_crops
+            # Sum over teacher crops, weight by alpha, then average
+            # per_sample_loss: [s, t, b] -> sum over t -> [s, b]
+            per_sample_loss = per_sample_loss.sum(dim=1)  # [s, b]
+            weighted = per_sample_loss * alpha_weights  # [s, b]
+            return weighted.sum() / (alpha_weights.sum() * n_terms + 1e-8)
         if not ignore_diagonal:
             loss = -torch.einsum("s b k, t b k -> ", student_logits, teacher_probs)
             return loss / (B * student_crops * teacher_crops)

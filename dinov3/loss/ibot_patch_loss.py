@@ -100,10 +100,17 @@ class iBOTPatchLoss(nn.Module):
         student_masks_flat,
         n_masked_patches=None,
         masks_weight=None,
+        alpha_patch_weights=None,
     ):
+        """
+        Args:
+            alpha_patch_weights: optional [n_masked_patches] tensor of per-patch alpha
+                weights in [0, 1]. When provided, each masked patch's loss contribution
+                is scaled by its alpha weight, so fully transparent patches (alpha=0)
+                contribute zero to the loss.
+        """
         t = teacher_patch_tokens_masked
         s = student_patch_tokens_masked
-        # loss = torch.sum(t * F.log_softmax(s / self.student_temp, dim=-1), dim=-1)
         loss = lossfunc(t, s, self.student_temp)
         if masks_weight is None:
             masks_weight = (
@@ -114,6 +121,10 @@ class iBOTPatchLoss(nn.Module):
         if n_masked_patches is not None:
             loss = loss[:n_masked_patches]
         loss = loss * masks_weight
+        if alpha_patch_weights is not None:
+            if n_masked_patches is not None:
+                alpha_patch_weights = alpha_patch_weights[:n_masked_patches]
+            loss = loss * alpha_patch_weights
         return -loss.sum() / student_masks_flat.shape[0]
 
     @torch.no_grad()

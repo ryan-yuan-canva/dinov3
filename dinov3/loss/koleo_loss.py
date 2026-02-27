@@ -30,13 +30,24 @@ class KoLeoLoss(nn.Module):
         _, indices = torch.max(dots, dim=1)  # max inner prod -> min distance
         return indices
 
-    def forward(self, student_output, eps=1e-8):
+    def forward(self, student_output, eps=1e-8, alpha_image_weights=None):
         """
         Args:
             student_output (BxD): backbone output of student
+            alpha_image_weights: optional (B,) tensor of per-image alpha coverage.
+                Images with alpha coverage below a threshold are excluded from
+                the KoLeo computation to avoid polluting the uniformity signal
+                with representations from mostly-transparent images.
         """
         with torch.autocast("cuda", enabled=False):
             student_output = F.normalize(student_output, eps=eps, p=2, dim=-1)
+
+            if alpha_image_weights is not None:
+                valid_mask = alpha_image_weights > 0.05
+                if valid_mask.sum() < 2:
+                    return student_output.new_tensor(0.0)
+                student_output = student_output[valid_mask]
+
             indices = self.pairwise_NNs_inner(student_output)
             distances = self.pdist(student_output, student_output[indices])  # BxD, BxD -> B
             loss = -torch.log(distances + eps).mean()

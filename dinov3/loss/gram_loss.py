@@ -31,13 +31,16 @@ class GramLoss(nn.Module):
         if self.remove_neg or self.remove_only_teacher_neg:
             assert self.remove_neg != self.remove_only_teacher_neg
 
-    def forward(self, output_feats, target_feats, img_level=True):
+    def forward(self, output_feats, target_feats, img_level=True, alpha_patch_weights=None):
         """Compute the MSE loss between the gram matrix of the input and target features.
 
         Args:
             output_feats: Pytorch tensor (B, N, dim) or (B*N, dim) if img_level == False
             target_feats: Pytorch tensor (B, N, dim) or (B*N, dim) if img_level == False
             img_level: bool, if true gram computed at the image level only else over the entire batch
+            alpha_patch_weights: optional (B, N) or (B*N,) tensor of per-patch alpha weights.
+                When provided, the Gram matrix MSE is weighted so that pairs involving
+                transparent patches contribute less.
         Returns:
             loss: scalar
         """
@@ -80,5 +83,17 @@ class GramLoss(nn.Module):
             # Remove only the negative sim values of the teacher
             target_sim[target_sim < 0] = 0.0
             student_sim[(student_sim < 0) & (target_sim < 0)] = 0.0
+
+        if alpha_patch_weights is not None:
+            # Build pairwise weight matrix: w_ij = w_i * w_j
+            # so pairs involving transparent patches are downweighted
+            if img_level and len(alpha_patch_weights.shape) == 2:
+                # alpha_patch_weights: (B, N) -> pairwise: (B, N, N)
+                pw = alpha_patch_weights.unsqueeze(-1) * alpha_patch_weights.unsqueeze(-2)
+            else:
+                # alpha_patch_weights: (B*N,) -> pairwise: (B*N, B*N)
+                pw = alpha_patch_weights.unsqueeze(-1) * alpha_patch_weights.unsqueeze(-2)
+            diff_sq = (student_sim - target_sim) ** 2
+            return (diff_sq * pw).sum() / pw.sum().clamp(min=1e-8)
 
         return self.mse_loss(student_sim, target_sim)
