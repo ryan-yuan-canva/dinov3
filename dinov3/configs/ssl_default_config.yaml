@@ -160,6 +160,15 @@ crops:
   localcrops_subset_of_globalcrops: false
   share_color_jitter: false
   horizontal_flips: true
+  image_mode: RGB  # Decoder mode for images. Use RGBA to keep alpha channel.
+  rgba_premultiply_alpha: false  # If true and alpha is present, RGB is multiplied by alpha before normalization.
+  rgba_importance_sampling: false  # If true with RGBA images, random crops favor non-transparent regions.
+  rgba_importance_min_alpha: 0.02  # Threshold used by importance sampling to define visible pixels.
+  rgba_importance_num_candidates: 8  # Number of candidate crops ranked by alpha coverage.
+  rgba_importance_num_attempts: 10  # Random attempts used to sample each candidate crop.
+  rgba_layer_composition_prob: 0.0  # Probability of creating synthetic multi-layer RGBA compositions.
+  rgba_layer_composition_min_layers: 2  # Minimum number of layers in synthetic composition.
+  rgba_layer_composition_max_layers: 4  # Maximum number of layers in synthetic composition.
   gram_teacher_no_distortions: false  # If True, no distortions are applied to gram teacher crops
   rgb_mean:
   - 0.485

@@ -7,6 +7,7 @@ import csv
 import logging
 import os
 from enum import Enum
+from functools import partial
 from typing import Callable, List, Optional, Tuple, Union
 
 import numpy as np
@@ -62,6 +63,7 @@ class ImageNet(ExtendedVisionDataset):
         split: "ImageNet.Split",
         root: str,
         extra: str,
+        image_mode: str = "RGB",
         transforms: Optional[Callable] = None,
         transform: Optional[Callable] = None,
         target_transform: Optional[Callable] = None,
@@ -71,7 +73,7 @@ class ImageNet(ExtendedVisionDataset):
             transforms=transforms,
             transform=transform,
             target_transform=target_transform,
-            image_decoder=ImageDataDecoder,
+            image_decoder=partial(ImageDataDecoder, mode=image_mode),
             target_decoder=TargetDecoder,
         )
         self._extra_root = extra

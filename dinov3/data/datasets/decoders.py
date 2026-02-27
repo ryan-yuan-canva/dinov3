@@ -15,12 +15,13 @@ class Decoder:
 
 
 class ImageDataDecoder(Decoder):
-    def __init__(self, image_data: bytes) -> None:
+    def __init__(self, image_data: bytes, mode: str = "RGB") -> None:
         self._image_data = image_data
+        self._mode = mode
 
     def decode(self) -> Image:
         f = BytesIO(self._image_data)
-        return Image.open(f).convert(mode="RGB")
+        return Image.open(f).convert(mode=self._mode)
 
 
 class TargetDecoder(Decoder):

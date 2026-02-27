@@ -7,6 +7,7 @@ import os
 import warnings
 from dataclasses import dataclass
 from enum import Enum
+from functools import partial
 from functools import lru_cache
 from gzip import GzipFile
 from io import BytesIO
@@ -15,6 +16,7 @@ from typing import Any, Callable, List, Optional, Set, Tuple
 
 import numpy as np
 
+from .decoders import ImageDataDecoder
 from .extended import ExtendedVisionDataset
 
 _Labels = int
@@ -102,12 +104,19 @@ class ImageNet22k(ExtendedVisionDataset):
         *,
         root: str,
         extra: str,
+        image_mode: str = "RGB",
         transforms: Optional[Callable] = None,
         transform: Optional[Callable] = None,
         target_transform: Optional[Callable] = None,
         mmap_cache_size: int = _DEFAULT_MMAP_CACHE_SIZE,
     ) -> None:
-        super().__init__(root, transforms, transform, target_transform)
+        super().__init__(
+            root=root,
+            transforms=transforms,
+            transform=transform,
+            target_transform=target_transform,
+            image_decoder=partial(ImageDataDecoder, mode=image_mode),
+        )
         self._extra_root = extra
 
         entries_path = self._get_entries_path(root)

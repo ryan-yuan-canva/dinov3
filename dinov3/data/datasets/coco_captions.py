@@ -7,6 +7,7 @@ import json
 import os
 import random
 from enum import Enum
+from functools import partial
 from typing import Callable, Dict, List, Optional, Union
 
 from .decoders import ImageDataDecoder, TargetDecoder
@@ -56,6 +57,7 @@ class CocoCaptions(ExtendedVisionDataset):
         *,
         split: "CocoCaptions.Split",
         root: Optional[str] = None,
+        image_mode: str = "RGB",
         transforms: Optional[Callable] = None,
         transform: Optional[Callable] = None,
         target_transform: Optional[Callable] = None,
@@ -65,7 +67,7 @@ class CocoCaptions(ExtendedVisionDataset):
             transforms=transforms,
             transform=transform,
             target_transform=target_transform,
-            image_decoder=ImageDataDecoder,
+            image_decoder=partial(ImageDataDecoder, mode=image_mode),
             target_decoder=TargetDecoder,
         )
 

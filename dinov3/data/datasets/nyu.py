@@ -5,6 +5,7 @@
 
 import os
 from enum import Enum
+from functools import partial
 from typing import Any, Callable, Optional, Union
 
 from PIL import Image
@@ -37,12 +38,15 @@ class NYU(ExtendedVisionDataset):
         *,
         split: "NYU.Split",
         root: Optional[str] = None,
+        image_mode: str = "RGB",
         transforms: Optional[Callable] = None,
         transform: Optional[Callable] = None,
         target_transform: Optional[Callable] = None,
         image_decoder: Decoder = ImageDataDecoder,
         target_decoder: Decoder = DenseTargetDecoder,
     ) -> None:
+        if image_decoder is ImageDataDecoder:
+            image_decoder = partial(ImageDataDecoder, mode=image_mode)
         super().__init__(
             root=root,
             transforms=transforms,

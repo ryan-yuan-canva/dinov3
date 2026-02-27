@@ -652,6 +652,28 @@ Training time is approximately 14 hours and the resulting checkpoint should reac
 
 The training code saves the weights of the teacher in the eval folder every 12500 iterations for evaluation.
 
+### Fine-tuning on RGBA datasets (alpha-aware)
+
+To keep alpha channels in the training pipeline, pass `image_mode=RGBA` in the dataset string
+and use 4-channel patch embeddings with `student.in_chans=4`.
+When loading RGB pretrained checkpoints into RGBA models, the patch embedding weights are
+adapted automatically by keeping RGB weights and zero-initializing the extra channel.
+
+Example launch arguments:
+
+```shell
+PYTHONPATH=${PWD} python -m dinov3.run.submit dinov3/train/train.py \
+  --nodes 1 \
+  --config-file dinov3/configs/train/vitl_im1k_lin834.yaml \
+  --output-dir <PATH/TO/OUTPUT/DIR> \
+  train.dataset_path=ImageNet22k:root=<PATH/TO/DATASET>:extra=<PATH/TO/DATASET>:image_mode=RGBA \
+  student.in_chans=4 \
+  crops.image_mode=RGBA \
+  crops.rgba_premultiply_alpha=true \
+  crops.rgba_importance_sampling=true \
+  crops.rgba_layer_composition_prob=0.15
+```
+
 ### Exact DINOv3 setup: training DINOv3 ViT-7B/16
 
 DINOv3 ViT-7B/16 is trained on a private dataset. The training involves 3 stages:

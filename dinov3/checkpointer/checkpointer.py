@@ -42,6 +42,41 @@ from torch.distributed.checkpoint.stateful import Stateful
 logger = logging.getLogger("dinov3")
 
 
+def _adapt_conv_input_channels(weight: torch.Tensor, target_in_chans: int) -> torch.Tensor:
+    current_in_chans = weight.shape[1]
+    if current_in_chans == target_in_chans:
+        return weight
+    if target_in_chans < current_in_chans:
+        return weight[:, :target_in_chans, ...]
+    # Initialize extra channels to zeros so loading RGB checkpoints into RGBA models
+    # starts from the original RGB behavior.
+    expanded = weight.new_zeros((weight.shape[0], target_in_chans, *weight.shape[2:]))
+    expanded[:, :current_in_chans, ...] = weight
+    return expanded
+
+
+def _adapt_input_projections_if_needed(
+    state_dict: dict[str, torch.Tensor], model_state_dict: dict[str, torch.Tensor]
+) -> dict[str, torch.Tensor]:
+    for key, loaded_tensor in list(state_dict.items()):
+        if key not in model_state_dict:
+            continue
+        target_tensor = model_state_dict[key]
+        if loaded_tensor.ndim != 4 or target_tensor.ndim != 4:
+            continue
+        if loaded_tensor.shape[0] != target_tensor.shape[0]:
+            continue
+        if loaded_tensor.shape[2:] != target_tensor.shape[2:]:
+            continue
+        if loaded_tensor.shape[1] == target_tensor.shape[1]:
+            continue
+        state_dict[key] = _adapt_conv_input_channels(loaded_tensor, target_tensor.shape[1])
+        logger.info(
+            f"Adapted input projection '{key}' from {tuple(loaded_tensor.shape)} to {tuple(state_dict[key].shape)}"
+        )
+    return state_dict
+
+
 class CheckpointRetentionPolicy(Enum):
     ALL = "all"  # keep all checkpoints
     BEST = "best"
@@ -275,6 +310,7 @@ def init_fsdp_model_from_checkpoint(
     if not Path(checkpoint_path).is_dir():  # PyTorch standard checkpoint
         logger.info(f"Loading pretrained weights from {checkpoint_path}")
         chkpt = torch.load(checkpoint_path, map_location="cpu")["teacher"]
+        chkpt = _adapt_input_projections_if_needed(chkpt, model.state_dict())
         from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 
         if process_group is None:
@@ -316,6 +352,7 @@ def init_model_from_checkpoint_for_evals(
     state_dict = {k.replace("module.", ""): v for k, v in state_dict.items()}
     # remove `backbone.` prefix induced by multicrop wrapper
     state_dict = {k.replace("backbone.", ""): v for k, v in state_dict.items()}
+    state_dict = _adapt_input_projections_if_needed(state_dict, model.state_dict())
     msg = model.load_state_dict(state_dict, strict=False)
     logger.info("Pretrained weights found at {} and loaded with msg: {}".format(pretrained_weights, msg))
 
