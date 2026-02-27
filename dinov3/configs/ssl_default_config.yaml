@@ -22,6 +22,7 @@ dino:
   koleo_distributed_loss_group_size: null  # Size of the nearest neighbor set for distributed Koleo. If None, uses global batch size.
   koleo_distributed_loss_group_data: true # group data from adjacent ranks to make sure koleo is applied on the same data distribution
   force_weight_norm: false
+  skip_local_loss: false  # If true, skip the DINO local crop loss entirely and avoid sending local crops through the student backbone. Useful for RGBA fine-tuning where small local crops often land on transparent regions.
   reweight_dino_local_loss: false # If true, reweighting of DINO loss
   local_loss_weight_schedule:  # Schedule for local loss weight, enabled if reweight_dino_local_loss is true
     start: 0.5

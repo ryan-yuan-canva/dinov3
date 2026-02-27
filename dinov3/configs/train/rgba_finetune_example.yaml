@@ -13,6 +13,7 @@
 dino:
   loss_weight: 1.0
   global_ignore_diagonal: true
+  skip_local_loss: true  # Skip DINO local crop loss -- critical for RGBA where small crops often land on transparent regions, producing meaningless CLS tokens
   head_n_prototypes: 65536
   head_bottleneck_dim: 256
   head_norm_last_layer: false

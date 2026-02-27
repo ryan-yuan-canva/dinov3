@@ -37,7 +37,9 @@ class SSLMetaArch(nn.Module):
         super().__init__()
 
         # assert cfg.multidistillation.enabled is False
-        assert cfg.crops.local_crops_number > 0
+        self.skip_local_loss = getattr(cfg.dino, "skip_local_loss", False)
+        if not self.skip_local_loss:
+            assert cfg.crops.local_crops_number > 0
         assert cfg.ibot.separate_head is True
         assert cfg.train.centering == "sinkhorn_knopp"
 
@@ -65,6 +67,7 @@ class SSLMetaArch(nn.Module):
 
         logger.info("OPTIONS -- DINO")
         logger.info(f"OPTIONS -- DINO -- loss_weight: {cfg.dino.loss_weight}")
+        logger.info(f"OPTIONS -- DINO -- skip_local_loss: {self.skip_local_loss}")
         logger.info(f"OPTIONS -- DINO -- global_ignore_diagonal: {cfg.dino.global_ignore_diagonal}")
         logger.info(f"OPTIONS -- DINO -- head_n_prototypes: {cfg.dino.head_n_prototypes}")
         logger.info(f"OPTIONS -- DINO -- head_bottleneck_dim: {cfg.dino.head_bottleneck_dim}")
@@ -368,13 +371,16 @@ class SSLMetaArch(nn.Module):
         # Shapes
         n_global_crops = 2
         n_local_crops = self.n_local_crops  # self.cfg.crops.local_crops_number
-        B = data["collated_local_crops"].shape[0] // n_local_crops
-        assert data["collated_global_crops"].shape[0] == n_global_crops * B
+        if self.skip_local_loss:
+            B = data["collated_global_crops"].shape[0] // n_global_crops
+        else:
+            B = data["collated_local_crops"].shape[0] // n_local_crops
+            assert data["collated_global_crops"].shape[0] == n_global_crops * B
         metrics_dict["local_batch_size"] = B
         metrics_dict["global_batch_size"] = data["global_batch_size"]
 
         global_crops = data["collated_global_crops"].cuda(non_blocking=True)
-        local_crops = data["collated_local_crops"].cuda(non_blocking=True)
+        local_crops = data["collated_local_crops"].cuda(non_blocking=True) if not self.skip_local_loss else None
         masks = data["collated_masks"].cuda(non_blocking=True)
         mask_indices_list = data["mask_indices_list"].cuda(non_blocking=True)
         masks_weight = data["masks_weight"].cuda(non_blocking=True)
@@ -391,7 +397,10 @@ class SSLMetaArch(nn.Module):
         # RGBA alpha weights for loss masking
         if self.rgba_alpha_loss_weighting and "collated_global_alpha_weights" in data:
             global_alpha_weights = data["collated_global_alpha_weights"].cuda(non_blocking=True)
-            local_alpha_weights = data["collated_local_alpha_weights"].cuda(non_blocking=True)
+            local_alpha_weights = (
+                data["collated_local_alpha_weights"].cuda(non_blocking=True)
+                if not self.skip_local_loss else None
+            )
         else:
             global_alpha_weights = None
             local_alpha_weights = None
@@ -408,7 +417,7 @@ class SSLMetaArch(nn.Module):
         # Student output (will trigger an all-gather to unshard)
         student_global, student_local = self.get_student_output(
             global_crops=global_crops.unflatten(0, (n_global_crops, B)),
-            local_crops=local_crops.unflatten(0, (n_local_crops, B)),
+            local_crops=local_crops.unflatten(0, (n_local_crops, B)) if local_crops is not None else None,
             upperbound=data["upperbound"],
             masks=masks,
             mask_indices_list=mask_indices_list,
@@ -546,55 +555,71 @@ class SSLMetaArch(nn.Module):
 
     def get_student_output(self, *, global_crops, local_crops, upperbound, masks, mask_indices_list):
         n_global_crops, B, rgb, H, W = global_crops.shape
-        n_local_crops, B, rgb, H, W = local_crops.shape
 
-        global_crops = global_crops.flatten(0, 1)
+        global_crops_flat = global_crops.flatten(0, 1)
 
-        # Forward global and local crops through the student backbone jointly
-        global_out, local_out = self.student.backbone(
-            [global_crops, local_crops.flatten(0, 1)],
-            masks=[masks if not self.is_distillation_enabled else None, None],
-            is_training=True,
-        )
-        g_cls, g_reg, g_patch = (
-            global_out["x_norm_clstoken"],
-            global_out["x_storage_tokens"],
-            global_out["x_norm_patchtokens"],
-        )
-        l_cls, l_reg, l_patch = (
-            local_out["x_norm_clstoken"],
-            local_out["x_storage_tokens"],
-            local_out["x_norm_patchtokens"],
-        )
+        if local_crops is not None:
+            n_local_crops = local_crops.shape[0]
+            # Forward global and local crops through the student backbone jointly
+            backbone_outputs = self.student.backbone(
+                [global_crops_flat, local_crops.flatten(0, 1)],
+                masks=[masks if not self.is_distillation_enabled else None, None],
+                is_training=True,
+            )
+            global_out_raw, local_out_raw = backbone_outputs
+        else:
+            n_local_crops = 0
+            # Forward only global crops (skip_local_loss mode)
+            backbone_outputs = self.student.backbone(
+                [global_crops_flat],
+                masks=[masks if not self.is_distillation_enabled else None],
+                is_training=True,
+            )
+            global_out_raw = backbone_outputs[0]
+            local_out_raw = None
+
+        g_cls = global_out_raw["x_norm_clstoken"]
+        g_reg = global_out_raw["x_storage_tokens"]
+        g_patch = global_out_raw["x_norm_patchtokens"]
 
         # IBOT head only on masked patches
         masked_patches_pre_head = torch.index_select(g_patch.flatten(0, 1), dim=0, index=mask_indices_list)
         global_masked_patch_after_head = self.student.ibot_head(masked_patches_pre_head)
 
-        # DINO head on CLS tokens (all in one pass)
-        buffer = [
-            g_cls,  # [n_global_crops * B, D]
-            l_cls,  # [n_local_crops * B, D]
-        ]
-        sizes = [x.shape[0] for x in buffer]
-        buffer = torch.cat(buffer, dim=0)  # [n_global_crops * B + n_local_crops * B, D]
-        buffer = self.student.dino_head(buffer)  # [n_global_crops * B + n_local_crops * B, K]
-        buffer = torch.split_with_sizes(buffer, sizes, dim=0)
+        if local_out_raw is not None:
+            l_cls = local_out_raw["x_norm_clstoken"]
+            l_reg = local_out_raw["x_storage_tokens"]
+            l_patch = local_out_raw["x_norm_patchtokens"]
+            # DINO head on CLS tokens (global + local in one pass)
+            buffer = [g_cls, l_cls]
+            sizes = [x.shape[0] for x in buffer]
+            buffer = torch.cat(buffer, dim=0)
+            buffer = self.student.dino_head(buffer)
+            buffer = torch.split_with_sizes(buffer, sizes, dim=0)
+            global_cls_after_head = buffer[0]
+            local_cls_after_head = buffer[1]
+        else:
+            # DINO head on global CLS tokens only (no local crops)
+            global_cls_after_head = self.student.dino_head(g_cls)
 
         global_out = {
             "cls_pre_head": g_cls.unflatten(0, [n_global_crops, B]),  # [n_global_crops, B, D]
             "reg_pre_head": g_reg.unflatten(0, [n_global_crops, B]),  # [n_global_crops, B, R, D]
             "patch_pre_head": g_patch.unflatten(0, [n_global_crops, B]),  # [n_global_crops, B, P, D]
-            "cls_after_head": buffer[0].unflatten(0, [n_global_crops, B]),  # [n_global_crops, B, K],
+            "cls_after_head": global_cls_after_head.unflatten(0, [n_global_crops, B]),  # [n_global_crops, B, K]
             "masked_patch_after_head": global_masked_patch_after_head,  # [n_masked_patches, K]
             "masked_patch_pre_head": masked_patches_pre_head,  # [n_masked_patches, D]
         }
-        local_out = {
-            "cls_pre_head": l_cls.unflatten(0, [n_local_crops, B]),  # [n_local_crops, B, D]
-            "reg_pre_head": l_reg.unflatten(0, [n_local_crops, B]),  # [n_local_crops, B, R, D]
-            "patch_pre_head": l_patch.unflatten(0, [n_local_crops, B]),  # [n_local_crops, B, P, D]
-            "cls_after_head": buffer[1].unflatten(0, [n_local_crops, B]),  # [n_local_crops, B, K],
-        }
+
+        if local_out_raw is not None:
+            local_out = {
+                "cls_pre_head": l_cls.unflatten(0, [n_local_crops, B]),  # [n_local_crops, B, D]
+                "reg_pre_head": l_reg.unflatten(0, [n_local_crops, B]),  # [n_local_crops, B, R, D]
+                "patch_pre_head": l_patch.unflatten(0, [n_local_crops, B]),  # [n_local_crops, B, P, D]
+                "cls_after_head": local_cls_after_head.unflatten(0, [n_local_crops, B]),  # [n_local_crops, B, K]
+            }
+        else:
+            local_out = None
 
         return global_out, local_out
 
@@ -613,7 +638,7 @@ class SSLMetaArch(nn.Module):
         local_alpha_weights=None,
     ):
         n_global_crops = student_global["cls_after_head"].shape[0]
-        n_local_crops = student_local["cls_after_head"].shape[0]
+        n_local_crops = student_local["cls_after_head"].shape[0] if student_local is not None else 0
         B = student_global["cls_after_head"].shape[1]
         loss_dict = {}
         loss_accumulator = 0.0
@@ -622,9 +647,13 @@ class SSLMetaArch(nn.Module):
         dino_global_terms = (
             n_global_crops * (n_global_crops - 1) if self.dino_global_ignore_diagonal else n_global_crops**2
         )
-        dino_local_terms = n_global_crops * n_local_crops
-        dino_global_scale = dino_global_terms / (dino_global_terms + dino_local_terms)
-        dino_local_scale = dino_local_terms / (dino_global_terms + dino_local_terms)
+        if self.skip_local_loss or student_local is None:
+            dino_global_scale = 1.0
+            dino_local_scale = 0.0
+        else:
+            dino_local_terms = n_global_crops * n_local_crops
+            dino_global_scale = dino_global_terms / (dino_global_terms + dino_local_terms)
+            dino_local_scale = dino_local_terms / (dino_global_terms + dino_local_terms)
         koleo_scale = n_global_crops
 
         # Prepare per-image alpha weights for DINO CLS loss
@@ -632,28 +661,34 @@ class SSLMetaArch(nn.Module):
         if global_alpha_weights is not None:
             global_alpha_per_image = global_alpha_weights.mean(dim=-1)  # [n_global_crops * B]
             global_alpha_per_image = global_alpha_per_image.unflatten(0, (n_global_crops, B))  # [n_global, B]
+        else:
+            global_alpha_per_image = None
+
+        if local_alpha_weights is not None and n_local_crops > 0:
             local_alpha_per_image = local_alpha_weights.mean(dim=-1)  # [n_local_crops * B]
             local_alpha_per_image = local_alpha_per_image.unflatten(0, (n_local_crops, B))  # [n_local, B]
         else:
-            global_alpha_per_image = None
             local_alpha_per_image = None
 
         # DINO local loss: compare post-head CLS tokens: student(local crops) vs. teacher(global crops)
-        dino_local_crops_loss = self.dino_loss(
-            student_logits=student_local["cls_after_head"],
-            teacher_probs=teacher_global["cls_centered"],
-            alpha_weights=local_alpha_per_image,
-        )
-        loss_dict["dino_local_crops_loss"] = dino_local_crops_loss
+        if not self.skip_local_loss and student_local is not None:
+            dino_local_crops_loss = self.dino_loss(
+                student_logits=student_local["cls_after_head"],
+                teacher_probs=teacher_global["cls_centered"],
+                alpha_weights=local_alpha_per_image,
+            )
+            loss_dict["dino_local_crops_loss"] = dino_local_crops_loss
 
-        # Reweighting of DINO loss
-        if self.cfg.dino.reweight_dino_local_loss:
-            local_weight = self.dino_local_loss_schedule[iteration]
+            if self.cfg.dino.reweight_dino_local_loss:
+                local_weight = self.dino_local_loss_schedule[iteration]
+            else:
+                local_weight = 1.0
+
+            loss_dict["dino_local_loss_weight"] = local_weight
+            loss_accumulator += self.dino_loss_weight * dino_local_scale * local_weight * dino_local_crops_loss
         else:
-            local_weight = 1.0
-
-        loss_dict["dino_local_loss_weight"] = local_weight
-        loss_accumulator += self.dino_loss_weight * dino_local_scale * local_weight * dino_local_crops_loss
+            loss_dict["dino_local_crops_loss"] = 0.0
+            loss_dict["dino_local_loss_weight"] = 0.0
 
         # DINO global loss: compare post-head CLS tokens: student(global crops) vs. teacher(global crops)
         dino_global_crops_loss = self.dino_loss(
