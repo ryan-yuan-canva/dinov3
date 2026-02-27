@@ -23,6 +23,17 @@ class ImageDataDecoder(Decoder):
         return Image.open(f).convert(mode="RGB")
 
 
+class RGBAImageDataDecoder(Decoder):
+    """Decodes image data into RGBA mode, filling missing alpha with 255 (fully opaque)."""
+
+    def __init__(self, image_data: bytes) -> None:
+        self._image_data = image_data
+
+    def decode(self) -> Image:
+        f = BytesIO(self._image_data)
+        return Image.open(f).convert(mode="RGBA")
+
+
 class TargetDecoder(Decoder):
     def __init__(self, target: Any):
         self._target = target
