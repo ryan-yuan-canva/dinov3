@@ -1,0 +1,144 @@
+# Example config for fine-tuning DINOv3 on RGBA data with alpha-aware losses.
+#
+# Usage:
+#   python -m dinov3.train.train \
+#     --config-file dinov3/configs/train/rgba_finetune_example.yaml \
+#     train.dataset_path=RGBADataset:root=/path/to/rgba/images
+#
+# For multi-layer compositing:
+#   python -m dinov3.train.train \
+#     --config-file dinov3/configs/train/rgba_finetune_example.yaml \
+#     train.dataset_path=RGBAMultiLayerDataset:root=/path/to/rgba/assets
+
+dino:
+  loss_weight: 1.0
+  global_ignore_diagonal: true
+  head_n_prototypes: 65536
+  head_bottleneck_dim: 256
+  head_norm_last_layer: false
+  head_nlayers: 3
+  head_hidden_dim: 2048
+  koleo_loss_weight: 0.1
+  koleo_loss_distributed: false
+  koleo_topk: 1
+  koleo_distributed_replicas: 0
+  koleo_distributed_loss_group_size: null
+  force_weight_norm: false
+  reweight_dino_local_loss: false
+ibot:
+  loss_weight: 1.0
+  mask_sample_probability: 0.5
+  mask_ratio_min_max:
+  - 0.1
+  - 0.5
+  mask_random_circular_shift: false
+  force_masking_even_with_zero_weight: false
+  separate_head: true
+  head_n_prototypes: 65536
+  head_bottleneck_dim: 256
+  head_norm_last_layer: false
+  head_nlayers: 3
+  head_hidden_dim: 2048
+gram:
+  use_loss: false
+  compute_stats: false
+
+# RGBA-specific settings
+rgba:
+  enabled: true
+  min_alpha_coverage: 0.1
+  alpha_loss_weighting: true
+  rgb_mean:
+  - 0.485
+  - 0.456
+  - 0.406
+  rgb_std:
+  - 0.229
+  - 0.224
+  - 0.225
+  alpha_mean: 0.5
+  alpha_std: 0.5
+  multi_layer:
+    enabled: false
+    canvas_size: 512
+    n_layers_min: 2
+    n_layers_max: 6
+    layer_scale_min: 0.2
+    layer_scale_max: 1.0
+    background_mode: random_color
+    dataset_length: 100000
+
+train:
+  batch_size_per_gpu: 32
+  dataset_path: null  # Set via CLI: RGBADataset:root=/path or RGBAMultiLayerDataset:root=/path
+  saveckp_freq: 20
+  seed: 0
+  num_workers: 8
+  OFFICIAL_EPOCH_LENGTH: 1250
+  centering: sinkhorn_knopp
+  compile: true
+
+student:
+  arch: vit_large
+  patch_size: 16
+  drop_path_rate: 0.3
+  layerscale: 1.0e-05
+  pretrained_weights: ''
+  ffn_layer: mlp
+  ffn_ratio: 4.0
+  resume_from_teacher_chkpt: ''
+  qkv_bias: true
+  proj_bias: true
+  ffn_bias: true
+  norm_layer: layernorm
+  n_storage_tokens: 0
+  mask_k_bias: false
+  untie_cls_and_patch_norms: false
+  untie_global_and_local_cls_norm: false
+  in_chans: 4  # 4 channels for RGBA input
+  pos_embed_type: rope
+  pos_embed_rope_base: 100.0
+  pos_embed_rope_normalize_coords: separate
+  pos_embed_rope_dtype: bf16
+
+teacher:
+  momentum_teacher: 0.996
+  final_momentum_teacher: 1
+  warmup_teacher_temp: 0.04
+  teacher_temp: 0.07
+  warmup_teacher_temp_epochs: 10
+  in_chans: 4
+
+optim:
+  epochs: 100
+  optimizer: adamw
+  weight_decay: 0.04
+  weight_decay_end: 0.4
+  lr: 0.0005
+  warmup_epochs: 10
+  min_lr: 1.0e-06
+  clip_grad: 3.0
+  freeze_last_layer_epochs: 1
+  scaling_rule: sqrt_wrt_1024
+  patch_embed_lr_mult: 0.2
+  layerwise_decay: 0.9
+
+crops:
+  global_crops_scale:
+  - 0.32
+  - 1.0
+  local_crops_number: 8
+  local_crops_scale:
+  - 0.05
+  - 0.32
+  global_crops_size: 224
+  local_crops_size: 96
+  horizontal_flips: true
+  rgb_mean:
+  - 0.485
+  - 0.456
+  - 0.406
+  rgb_std:
+  - 0.229
+  - 0.224
+  - 0.225

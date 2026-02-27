@@ -170,6 +170,29 @@ crops:
   - 0.224
   - 0.225
   teacher_to_student_resolution_scale: 1.0
+rgba:
+  enabled: false  # (bool) Enable RGBA mode for transparent image training
+  min_alpha_coverage: 0.1  # (float) Minimum fraction of non-transparent pixels for crop acceptance
+  alpha_loss_weighting: true  # (bool) Weight losses by per-patch alpha values
+  rgb_mean:  # RGB channel normalization mean
+  - 0.485
+  - 0.456
+  - 0.406
+  rgb_std:  # RGB channel normalization std
+  - 0.229
+  - 0.224
+  - 0.225
+  alpha_mean: 0.5  # Alpha channel normalization mean
+  alpha_std: 0.5  # Alpha channel normalization std
+  multi_layer:
+    enabled: false  # (bool) Enable multi-layer RGBA compositing dataset
+    canvas_size: 512  # (int) Output canvas size (square)
+    n_layers_min: 2  # (int) Minimum number of layers per composite
+    n_layers_max: 6  # (int) Maximum number of layers per composite
+    layer_scale_min: 0.2  # (float) Minimum layer scale relative to canvas
+    layer_scale_max: 1.0  # (float) Maximum layer scale relative to canvas
+    background_mode: random_color  # (str) One of: random_color, white, black, transparent
+    dataset_length: 100000  # (int) Virtual dataset length for multi-layer compositing
 evaluation:
   eval_period_iterations: 12500
   low_freq_every: 5
