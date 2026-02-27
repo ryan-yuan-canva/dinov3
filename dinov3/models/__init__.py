@@ -32,11 +32,30 @@ def init_fp8(model: nn.Module, args) -> nn.Module:
     return convert_linears_to_fp8(model, filter=args.fp8_filter)
 
 
+def expand_patch_embed_for_rgba(state_dict: dict, key_prefix: str = "patch_embed.proj.") -> dict:
+    """Expand a 3-channel pretrained patch embedding to 4 channels (RGBA).
+
+    The alpha channel weights are zero-initialized so that loading from an RGB
+    pretrained checkpoint preserves the original behavior, while allowing the
+    model to gradually learn alpha features during fine-tuning.
+    """
+    weight_key = key_prefix + "weight"
+    if weight_key in state_dict:
+        w = state_dict[weight_key]  # [out_dim, 3, pH, pW]
+        if w.shape[1] == 3:
+            alpha_weights = torch.zeros(w.shape[0], 1, w.shape[2], w.shape[3], dtype=w.dtype, device=w.device)
+            state_dict[weight_key] = torch.cat([w, alpha_weights], dim=1)
+            logger.info(f"Expanded patch embed weights from 3 to 4 channels (alpha zero-initialized)")
+    return state_dict
+
+
 def build_model(args, only_teacher=False, img_size=224, device=None):
+    in_chans = getattr(args, "in_chans", 3)
     if "vit" in args.arch:
         vit_kwargs = dict(
             img_size=img_size,
             patch_size=args.patch_size,
+            in_chans=in_chans,
             pos_embed_rope_base=args.pos_embed_rope_base,
             pos_embed_rope_min_period=args.pos_embed_rope_min_period,
             pos_embed_rope_max_period=args.pos_embed_rope_max_period,
